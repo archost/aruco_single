@@ -142,7 +142,7 @@ struct Line {
 
 // Unit square -> quadrilateral. Store only offsets for the 8x8 cell centers.
 // The grid includes the black border. Each offset starts a 2x2 sample.
-bool make_grid(const uint8_t *gray, Point corner[4], uint32_t *offset)
+bool make_grid(const uint8_t *gray, Point corner[4], uint32_t *offset, Pixel &center)
 {
     Line side[4];
     for (int i = 0; i < 4; ++i) {
@@ -153,6 +153,11 @@ bool make_grid(const uint8_t *gray, Point corner[4], uint32_t *offset)
     for (int i = 0; i < 4; ++i)
         if (!side[(i + 3) & 3].intersect(side[i], corner[i])) return false;
 
+    for (int i = 0; i < 4; ++i) {
+        const auto edge = corner[(i + 1) & 3] - corner[i];
+        const auto next = corner[(i + 2) & 3] - corner[(i + 1) & 3];
+        if (edge.cross(next) < 200.f) return false;
+    }
     const auto a = corner[0], b = corner[1], c = corner[2], d = corner[3];
     const auto diff = (a - b) + (c - d);
     const float det = (b - c).cross(d - c);
@@ -161,6 +166,8 @@ bool make_grid(const uint8_t *gray, Point corner[4], uint32_t *offset)
     const float h = (b - c).cross(diff) / det;
     if (1 + std::min(g, 0.f) + std::min(h, 0.f) < 0.2f) return false;
     const Point dx = b * (1 + g) - a, dy = d * (1 + h) - a;
+    const Point mid = (a * 2.f + dx + dy) * (1.f / (2.f + g + h));
+    center = {mid.x, mid.y};
     for (int j = 0; j < 8; ++j) {
         const float v = (j + 0.5f) / 8;
         for (int i = 0; i < 8; ++i) {
@@ -296,9 +303,9 @@ int Detector::component(int x, int y, const uint8_t *gray)
 
     // Find one diagonal via two farthest-point sweeps over row extrema.
     // The other corners maximize signed distance on each side of it.
-    struct Pixel { int x, y; };
-    auto farthest = [&](Pixel p) {
-        Pixel best = p;
+    struct GridPoint { int x, y; };
+    auto farthest = [&](GridPoint p) {
+        GridPoint best = p;
         int max_dist = 0;
         for (int j = y; j <= bottom; ++j) {
             const int i = p.x * 2 < left_[j] + right_[j] ? right_[j] : left_[j];
@@ -310,8 +317,8 @@ int Detector::component(int x, int y, const uint8_t *gray)
         }
         return best;
     };
-    const Pixel a = farthest({left_[y], y}), c = farthest(a);
-    Pixel b{}, d{};
+    const GridPoint a = farthest({left_[y], y}), c = farthest(a);
+    GridPoint b{}, d{};
     int low = 0, high = 0;
     for (int j = y; j <= bottom; ++j) {
         for (int i : {left_[j], right_[j]}) {
@@ -321,28 +328,50 @@ int Detector::component(int x, int y, const uint8_t *gray)
         }
     }
     if (low > -60 || high < 60 || high - low < dx * dy * 3 / 5) return none;
-    auto full = [](Pixel p) { return Point{2.f * p.x, 2.f * p.y}; };
-    Point corners[] = {full(a), full(b), full(c), full(d)};
-    if (!make_grid(gray, corners, samples_)) return none;
-    return decode(gray);
+    auto full = [](GridPoint p) { return Pixel{2.f * p.x, 2.f * p.y}; };
+    const Pixel seed[] = {full(a), full(b), full(c), full(d)};
+    return refine(gray, seed);
+}
+
+int Detector::refine(const uint8_t *gray, const Pixel seed[4])
+{
+    Point corners[4];
+    for (int i = 0; i < 4; ++i) corners[i] = {seed[i].x, seed[i].y};
+    Detection result;
+    if (!make_grid(gray, corners, samples_, result.center)) return none;
+    result.id = decode(gray);
+    if (result.id == none) return none;
+    for (int i = 0; i < 4; ++i) result.corners[i] = {corners[i].x, corners[i].y};
+    last_ = result;
+    return result.id;
+}
+
+Detection Detector::track(const uint8_t *gray)
+{
+    cache_hit_ = gray && have_grid_ && refine(gray, last_.corners) != none;
+    if (!cache_hit_) search(gray);
+    return last_;
 }
 
 int Detector::detect(const uint8_t *gray)
 {
     cache_hit_ = false;
-    if (!gray) {
-        have_grid_ = false;
-        return none;
-    }
-    if (have_grid_) {
+    if (gray && have_grid_) {
         // Re-read all cells including the border. Never reuse an old ID.
         const int id = decode(gray);
         if (id != none) {
             cache_hit_ = true;
             return id;
         }
-        have_grid_ = false;
     }
+    return search(gray);
+}
+
+int Detector::search(const uint8_t *gray)
+{
+    have_grid_ = false;
+    last_ = {};
+    if (!gray) return none;
     threshold(gray);
     for (int y = 0; y < h; ++y) {
         const auto *row = mask_ + (y + 1) * pitch + 1;

@@ -95,10 +95,58 @@ def exercise(proc):
     print(f"Passed {checks} frames")
 
 
+def tracking(proc):
+    checks = 0
+
+    def check(frame, expected, center=None, cached=None):
+        nonlocal checks
+        proc.stdin.write(frame.tobytes())
+        proc.stdin.flush()
+        code, fast, x, y, *corners = map(float, proc.stdout.readline().split())
+        assert code == expected, (checks, code, expected)
+        if cached is not None:
+            assert fast == cached, (checks, fast)
+        if center is None:
+            assert not any([x, y, *corners])
+        else:
+            assert np.linalg.norm(np.array([x, y]) - center) < 1, (checks, x, y, center)
+            quad = np.array(corners).reshape(4, 2)
+            assert cv.contourArea(quad.astype('float32'), oriented=True) > 0
+        checks += 1
+        return np.array(corners).reshape(4, 2)
+
+    for code in range(100):
+        for r in range(4):
+            check(blank, -1)
+            for i in range(5):
+                frame = marker(code, 96+i, 56-i, rotation=r)
+                quad = check(frame, code, [159.5+i, 119.5-i], i != 0)
+                np.testing.assert_allclose(quad.min(axis=0), [95.5+i, 55.5-i], atol=0.1)
+                np.testing.assert_allclose(quad.max(axis=0), [223.5+i, 183.5-i], atol=0.1)
+            check(np.fliplr(frame), code, [155.5, 115.5])
+    check(marker(0, 18, 12, 64), 0, [49.5, 43.5], False)
+    check(marker(88, 18, 12, 64), 88, [49.5, 43.5], True)
+    src = np.float32([[0, 0], [159, 0], [159, 159], [0, 159]])
+    dst = np.float32([[99, 56], [210, 61], [242, 190], [52, 179]])
+    transform = cv.getPerspectiveTransform(src, dst)
+    tag = cv.aruco.generateImageMarker(db, 23, 160)
+    frame = cv.warpPerspective(tag, transform, (320, 240), borderValue=255)
+    center = cv.perspectiveTransform(np.float32([[[79.5, 79.5]]]), transform)[0, 0]
+    check(frame, 23, center)
+    check(blank, -1)
+    print(f"Passed {checks} tracking frames")
+
+
 if __name__ == "__main__":
     with subprocess.Popen([str(Path(sys.argv[1]).resolve())], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as runner:
         exercise(runner)
+        runner.stdin.close()
+        if runner.wait():
+            raise SystemExit(runner.returncode)
+    with subprocess.Popen([str(Path(sys.argv[1]).resolve()), 'track'], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as runner:
+        tracking(runner)
         runner.stdin.close()
         if runner.wait():
             raise SystemExit(runner.returncode)
